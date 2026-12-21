@@ -3,6 +3,8 @@
 rem ==== Descargador de videos del navegador (bat + PowerShell + Python en un solo archivo) ====
 setlocal
 set "DV_SCRIPT=%~f0"
+rem Si se arrastra un CSV sobre el .bat, llega como primer argumento
+set "DV_ARG=%~1"
 title Descargador de videos
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex ([IO.File]::ReadAllText($env:DV_SCRIPT, [Text.Encoding]::UTF8))"
 if errorlevel 1 pause
@@ -554,7 +556,8 @@ function Invoke-YtDlp {
 
 function Start-Download {
     # Descarga y muestra el resultado. Devuelve @{ Ok; Errores }
-    param([string]$Url, [string[]]$FmtArgs, [string[]]$Extra, [string]$Template)
+    # Con -Silent no pregunta nada (lo usa el modo lote).
+    param([string]$Url, [string[]]$FmtArgs, [string[]]$Extra, [string]$Template, [switch]$Silent)
     $rutaFile = Join-Path $TmpDir 'ultimo.txt'
     if (Test-Path $rutaFile) { Remove-Item $rutaFile -Force }
     $ytArgs = $script:BaseArgs + $Extra + $FmtArgs + @(
@@ -578,9 +581,11 @@ function Start-Download {
         Write-Host '  LISTO. Guardado en:' -ForegroundColor Green
         Write-Host "  $archivo" -ForegroundColor Green
         Write-Host ''
-        $o = Read-Default '  Abrir la carpeta? (s/N)' 'n'
-        if ($o -match '^s') { Start-Process explorer.exe "/select,`"$archivo`"" }
-        return @{ Ok = $true; Errores = @() }
+        if (-not $Silent) {
+            $o = Read-Default '  Abrir la carpeta? (s/N)' 'n'
+            if ($o -match '^s') { Start-Process explorer.exe "/select,`"$archivo`"" }
+        }
+        return @{ Ok = $true; Errores = @(); Archivo = $archivo }
     }
     if ($errores.Count -eq 0) { $errores = @("yt-dlp termino con codigo $($res.Code) sin mensaje de error.") }
     return @{ Ok = $false; Errores = $errores; Code = $res.Code }
@@ -624,11 +629,14 @@ function Get-SafeName([string]$s) {
 }
 
 function Invoke-BrowserMode {
-    param([string]$Url, [string[]]$FmtArgs)
-    $py = Get-PythonPlaywright
+    # Con -Auto no abre Edge visible ni pregunta: toma el primer video encontrado.
+    # Devuelve @{ Ok; Errores; Archivo } como Start-Download.
+    param([string]$Url, [string[]]$FmtArgs, [switch]$Auto)
+    # (pip puede imprimir lineas: quedarse solo con el nombre del python)
+    $py = @(Get-PythonPlaywright) | Where-Object { $_ -in 'python', 'py' } | Select-Object -Last 1
     if (-not $py) {
         Show-Error -Titulo 'El modo navegador necesita Python con Playwright.' -Detalle @('No se encontro Python en esta PC.') -Sugerencia 'Instala Python con: winget install Python.Python.3.12  y volve a abrir el descargador.'
-        return
+        return @{ Ok = $false; Errores = @('Falta Python con Playwright para el modo navegador.') }
     }
 
     Write-Host ''
@@ -636,11 +644,11 @@ function Invoke-BrowserMode {
     Write-Host '  Esto tarda hasta 30 segundos.' -ForegroundColor DarkGray
     $data = Invoke-Sniffer -Py $py -Url $Url -Mode 'headless'
 
-    if (-not $data -or @($data.candidates).Count -eq 0) {
+    if ((-not $data -or @($data.candidates).Count -eq 0) -and -not $Auto) {
         Write-Host ''
         Write-Host '  No encontre el video automaticamente (puede pedir login o un clic).' -ForegroundColor Yellow
         $v = Read-Default '  Abrir Edge visible para que lo reproduzcas vos? (S/n)' 's'
-        if ($v -notmatch '^s') { return }
+        if ($v -notmatch '^s') { return @{ Ok = $false; Errores = @('Cancelado.') } }
         Write-Host ''
         Write-Host '  1. Se abre una ventana de Edge con la pagina.' -ForegroundColor White
         Write-Host '  2. Si pide, inicia sesion (queda guardada para la proxima).' -ForegroundColor White
@@ -652,8 +660,10 @@ function Invoke-BrowserMode {
     $cands = @()
     if ($data) { $cands = @($data.candidates) }
     if ($cands.Count -eq 0) {
-        Show-Error -Titulo 'No se encontro ningun video dentro de la pagina.' -Detalle @("URL: $Url") -Sugerencia 'Si el video se reproduce pero no aparece, probablemente tiene proteccion DRM y no se puede descargar.'
-        return
+        $sug = if ($Auto) { 'Puede pedir iniciar sesion o un clic. Bajalo despues de a uno con la opcion "1b" (Edge visible).' }
+               else { 'Si el video se reproduce pero no aparece, probablemente tiene proteccion DRM y no se puede descargar.' }
+        Show-Error -Titulo 'No se encontro ningun video dentro de la pagina.' -Detalle @("URL: $Url") -Sugerencia $sug
+        return @{ Ok = $false; Errores = @('Modo navegador: no se encontro ningun video en la pagina.') }
     }
 
     Write-Host ''
@@ -670,15 +680,19 @@ function Invoke-BrowserMode {
     }
     Write-Host '   Si hay varios, el primero suele ser el bueno (los cortos pueden ser publicidad).' -ForegroundColor DarkGray
     $maxTecla = [math]::Min($cands.Count, 9)
+    if ($Auto) {
+        Write-Host '  Modo lote: descargo el 1.' -ForegroundColor DarkGray
+        return (Start-CapturedDownload -Url $cands[0].url -Kind $cands[0].kind -Page $data.page -Title $data.title -Ua $script:UA -CookiesFile $data.cookies -FmtArgs $FmtArgs -Silent)
+    }
     $n = Read-Timeout -Prompt '  Cual descargo?' -Default '1' -Seconds 5 -Valid (1..$maxTecla | ForEach-Object { "$_" }) -Opciones "1-$maxTecla"
     if ($n -notmatch '^\d+$' -or [int]$n -lt 1 -or [int]$n -gt $cands.Count) { $n = '1' }
     $c = $cands[[int]$n - 1]
-    Start-CapturedDownload -Url $c.url -Kind $c.kind -Page $data.page -Title $data.title -Ua $script:UA -CookiesFile $data.cookies -FmtArgs $FmtArgs
+    return Start-CapturedDownload -Url $c.url -Kind $c.kind -Page $data.page -Title $data.title -Ua $script:UA -CookiesFile $data.cookies -FmtArgs $FmtArgs
 }
 
 function Start-CapturedDownload {
     # Descarga una direccion de video capturada (modo navegador o extension de Chrome)
-    param([string]$Url, [string]$Kind, [string]$Page, [string]$Title, [string]$Ua, [string]$CookiesFile, [string[]]$FmtArgs)
+    param([string]$Url, [string]$Kind, [string]$Page, [string]$Title, [string]$Ua, [string]$CookiesFile, [string[]]$FmtArgs, [switch]$Silent)
     $extra = @('--referer', $Page, '--user-agent', $Ua, '--concurrent-fragments', '4')
     if ($CookiesFile -and (Test-Path $CookiesFile) -and (Get-Item $CookiesFile).Length -gt 40) { $extra += @('--cookies', $CookiesFile) }
 
@@ -692,10 +706,174 @@ function Start-CapturedDownload {
         $template = ($nombre -replace '%', '%%') + '.%(ext)s'
     }
 
-    $r = Start-Download -Url $Url -FmtArgs $FmtArgs -Extra $extra -Template $template
+    $r = Start-Download -Url $Url -FmtArgs $FmtArgs -Extra $extra -Template $template -Silent:$Silent
     if (-not $r.Ok) {
         Show-Error -Titulo "No se pudo descargar el video encontrado (codigo $($r.Code))." -Detalle (@("Video: $Url") + $r.Errores) -Sugerencia ((Get-Hint $r.Errores) -replace 'Proba el MODO NAVEGADOR o ', 'Proba otro de la lista o ')
     }
+    return $r
+}
+
+# ---------- MODO LOTE: descargar todos los links de un CSV sin intervencion ----------
+function Get-CsvUrls {
+    # Toma el primer link (http/https) de cada fila, en cualquier columna y con
+    # cualquier separador (coma, punto y coma, tab). Ignora filas que empiezan con #.
+    param([string]$Path)
+    $urls = New-Object System.Collections.Generic.List[string]
+    foreach ($linea in [IO.File]::ReadAllLines($Path)) {
+        if ($linea.TrimStart().StartsWith('#')) { continue }
+        $m = [regex]::Match($linea, '"(https?://[^"\s]+)"|(https?://[^\s,;"<>]+)')
+        if (-not $m.Success) { continue }
+        $u = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        if (-not $urls.Contains($u)) { $urls.Add($u) }
+    }
+    return ,$urls
+}
+
+function Select-CsvFile {
+    $ruta = Read-Host '  Ruta del CSV (o arrastralo aca; Enter = buscar el archivo)'
+    $ruta = $ruta.Trim().Trim('"')
+    if ($ruta) { return $ruta }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = 'Elegi el listado de links'
+        $dlg.Filter = 'Listados (*.csv;*.txt)|*.csv;*.txt|Todos los archivos (*.*)|*.*'
+        $dlg.InitialDirectory = $script:Destino
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $dlg.FileName }
+    } catch {}
+    return $null
+}
+
+function Set-NoSleep([bool]$On) {
+    # Evita que la PC se suspenda mientras corre el lote (la pantalla si puede apagarse).
+    try {
+        if (-not ('DV.Power' -as [type])) {
+            Add-Type -Namespace DV -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
+        }
+        $flags = if ($On) { [uint32]'0x80000001' } else { [uint32]'0x80000000' }
+        [void][DV.Power]::SetThreadExecutionState($flags)
+    } catch {}
+}
+
+function Invoke-Batch {
+    param([string]$CsvPath)
+    if (-not $CsvPath -or -not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) {
+        Show-Error -Titulo 'No se encontro el archivo del listado.' -Detalle @("Ruta: '$CsvPath'") -Sugerencia 'Guarda el listado como .csv (Excel: Archivo > Guardar como > CSV) y volve a intentar.'
+        return
+    }
+    $CsvPath = (Resolve-Path -LiteralPath $CsvPath).Path
+    $urls = Get-CsvUrls -Path $CsvPath
+    if ($urls.Count -eq 0) {
+        Show-Error -Titulo 'El listado no tiene ningun link.' -Detalle @("Archivo: $CsvPath") -Sugerencia 'Cada fila tiene que tener una direccion que empiece con http:// o https://.'
+        return
+    }
+
+    $nombreLote = Get-SafeName ([IO.Path]::GetFileNameWithoutExtension($CsvPath))
+    $carpeta = Join-Path (Get-DownloadsFolder) $nombreLote
+    New-Item -ItemType Directory -Force -Path $carpeta | Out-Null
+    $hechosFile  = Join-Path $carpeta '_descargados.txt'
+    $informe     = Join-Path $carpeta ("_informe {0}.csv" -f (Get-Date -Format 'yyyy-MM-dd HHmm'))
+    $fallidosCsv = Join-Path $carpeta '_fallidos.csv'
+    $hechos = @()
+    if (Test-Path -LiteralPath $hechosFile) { $hechos = @(Get-Content -LiteralPath $hechosFile -Encoding UTF8) }
+    $pendientes = @($urls | Where-Object { $hechos -notcontains $_ })
+
+    Write-Host ''
+    Write-Host '  MODO LOTE' -ForegroundColor Cyan
+    Write-Host "  Listado : $CsvPath" -ForegroundColor White
+    Write-Host "  Links   : $($urls.Count) ($($urls.Count - $pendientes.Count) ya descargados antes, $($pendientes.Count) por bajar)" -ForegroundColor White
+    Write-Host "  Destino : $carpeta" -ForegroundColor White
+    if ($pendientes.Count -eq 0) {
+        Write-Host ''
+        Write-Host '  Todos los links de este listado ya estaban descargados.' -ForegroundColor Green
+        Write-Host "  (Para bajarlos de nuevo borra $hechosFile)" -ForegroundColor DarkGray
+        return
+    }
+
+    Write-Host ''
+    Write-Host '  Formato para todos los videos:' -ForegroundColor White
+    foreach ($k in $Formatos.Keys) { if ($k -ne '9') { Write-Host "   $k) $($Formatos[$k].Nombre)" } }
+    $f = Read-Timeout -Prompt '  Opcion' -Default '1' -Seconds 10 -Valid @('1', '2', '3', '4', '5', '6', '7', '8') -Opciones '1-8'
+    if ($f -notmatch '^[1-8]$') { $f = '1' }
+    $fmtArgs = $Formatos[$f].Args
+    Write-Host ''
+    Write-Host '  Desde aca no hace falta tocar nada. Podes dejar la PC sola.' -ForegroundColor Green
+    Write-Host '  (Ctrl+C corta el lote; al volver a abrir el mismo CSV sigue desde donde quedo.)' -ForegroundColor DarkGray
+
+    $destinoAnterior = $script:Destino
+    $script:Destino = $carpeta
+    $script:BaseArgs = @('--no-playlist', '--no-mtime', '--ffmpeg-location', $script:FfmpegDir, '--windows-filenames')
+    $extraCookies = @()
+    if ($script:CookiesBrowser) { $extraCookies = @('--cookies-from-browser', $script:CookiesBrowser) }
+
+    $ok = 0; $mal = New-Object System.Collections.Generic.List[string]
+    $inicio = Get-Date
+    Set-NoSleep $true
+    try {
+        for ($i = 0; $i -lt $pendientes.Count; $i++) {
+            $url = $pendientes[$i]
+            $host.UI.RawUI.WindowTitle = "Descargador de videos - lote $($i + 1) de $($pendientes.Count)"
+            Write-Host ''
+            Write-Host ('  ' + ('-' * 60)) -ForegroundColor DarkCyan
+            Write-Host ("  [ {0} de {1} ]  {2}" -f ($i + 1), $pendientes.Count, $url) -ForegroundColor Cyan
+            $r = $null; $via = 'yt-dlp'
+            try {
+                $r = Start-Download -Url $url -FmtArgs $fmtArgs -Extra $extraCookies -Template '%(title).150B [%(id)s].%(ext)s' -Silent
+                if (-not $r.Ok) {
+                    Show-Error -Titulo "yt-dlp no pudo con este link (codigo $($r.Code))." -Detalle $r.Errores -Sugerencia (Get-Hint $r.Errores)
+                    $sinArreglo = ($r.Errores -join ' ') -match 'DRM|HTTP Error 404|getaddrinfo'
+                    if (-not $sinArreglo) {
+                        $via = 'navegador'
+                        $r2 = Invoke-BrowserMode -Url $url -FmtArgs $fmtArgs -Auto
+                        if ($r2 -and $r2.Ok) { $r = $r2 } elseif ($r2) { $r.Errores = @($r.Errores) + @($r2.Errores) }
+                    }
+                }
+            } catch {
+                $r = @{ Ok = $false; Errores = @("Error inesperado: $($_.Exception.Message)") }
+            }
+
+            if ($r.Ok) {
+                $ok++
+                Add-Content -LiteralPath $hechosFile -Value $url -Encoding UTF8
+                $estado = 'OK'; $detalle = $r.Archivo
+            } else {
+                $mal.Add($url)
+                $estado = 'FALLO'; $detalle = (@($r.Errores) | Where-Object { $_ } | Select-Object -Last 1)
+            }
+            [pscustomobject]@{
+                Numero  = $i + 1
+                Link    = $url
+                Estado  = $estado
+                Via     = $via
+                Detalle = $detalle
+                Hora    = (Get-Date -Format 'HH:mm:ss')
+            } | Export-Csv -LiteralPath $informe -Append -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+        }
+    } finally {
+        Set-NoSleep $false
+        $script:Destino = $destinoAnterior
+        $host.UI.RawUI.WindowTitle = 'Descargador de videos'
+    }
+
+    if ($mal.Count -gt 0) {
+        Set-Content -LiteralPath $fallidosCsv -Value (@('link') + $mal) -Encoding UTF8
+    } elseif (Test-Path -LiteralPath $fallidosCsv) {
+        Remove-Item -LiteralPath $fallidosCsv -Force
+    }
+
+    $dur = (Get-Date) - $inicio
+    Write-Host ''
+    Write-Host ('  ' + ('=' * 60)) -ForegroundColor Cyan
+    Write-Host '  LOTE TERMINADO' -ForegroundColor Cyan
+    Write-Host ("  Descargados: {0}   Fallidos: {1}   Tiempo: {2:hh\:mm\:ss}" -f $ok, $mal.Count, $dur) -ForegroundColor $(if ($mal.Count) { 'Yellow' } else { 'Green' })
+    Write-Host "  Carpeta : $carpeta" -ForegroundColor White
+    Write-Host "  Informe : $informe" -ForegroundColor White
+    if ($mal.Count -gt 0) {
+        Write-Host "  Los que fallaron quedaron en: $fallidosCsv" -ForegroundColor Yellow
+        Write-Host '  Volve a cargar el MISMO CSV para reintentarlos (salta los que ya bajaron),' -ForegroundColor Yellow
+        Write-Host '  o bajalos de a uno con "1b" si piden iniciar sesion.' -ForegroundColor Yellow
+    }
+    try { Start-Process explorer.exe "`"$carpeta`"" } catch {}
 }
 
 # =========================== PROGRAMA PRINCIPAL ===========================
@@ -707,10 +885,19 @@ try {
     $Ffmpeg = Get-Tool 'ffmpeg'
     if (-not $Ffmpeg) { $Ffmpeg = Install-Ffmpeg }
     $FfmpegDir = Split-Path $Ffmpeg -Parent
+    $script:FfmpegDir = $FfmpegDir
 
     $script:Destino = Get-DownloadsFolder
     $script:UA = Get-EdgeUserAgent
     $CookiesBrowser = $null
+
+    # CSV arrastrado sobre el .bat: corre el lote directo
+    if ($env:DV_ARG) {
+        Invoke-Batch -CsvPath $env:DV_ARG
+        Write-Host ''
+        Read-Host '  Enter para cerrar' | Out-Null
+        exit 0
+    }
 
     while ($true) {
         Show-Title
@@ -740,6 +927,7 @@ try {
         }
         if ($candidatas.Count -eq 0) { Write-Host '   No detecte ninguna pestana. Pega la direccion del video.' -ForegroundColor DarkGray }
         Write-Host '   Agrega una "b" al numero (ej: 1b) para ir directo al MODO NAVEGADOR.' -ForegroundColor DarkGray
+        Write-Host '   l) Descargar un LISTADO de links (archivo CSV) sin intervencion' -ForegroundColor DarkGray
         Write-Host '   x) Instalar la extension de Chrome (usa tu sesion de Chrome)' -ForegroundColor DarkGray
         Write-Host '   c) Usar cookies del navegador (videos que piden iniciar sesion)' -ForegroundColor DarkGray
         Write-Host '   u) Actualizar yt-dlp     s) Salir' -ForegroundColor DarkGray
@@ -749,6 +937,14 @@ try {
 
         if ($sel -eq 's') { break }
         if ($sel -eq 'x') { Install-ChromeExtension; continue }
+        if ($sel -eq 'l') {
+            $script:CookiesBrowser = $CookiesBrowser
+            Invoke-Batch -CsvPath (Select-CsvFile)
+            Write-Host ''
+            $otra = Read-Default '  Volver al menu? (S/n)' 's'
+            if ($otra -notmatch '^s') { break }
+            continue
+        }
         if ($sel -eq 'u') {
             Write-Host ''
             & $script:YtDlp -U
@@ -812,9 +1008,9 @@ try {
 
         # ---- 3. Descargar ----
         if ($esCaptura) {
-            Start-CapturedDownload -Url $url -Kind $cap.kind -Page $cap.page -Title $cap.title -Ua $cap.ua -CookiesFile $cookiesChrome -FmtArgs $fmtArgs
+            $null = Start-CapturedDownload -Url $url -Kind $cap.kind -Page $cap.page -Title $cap.title -Ua $cap.ua -CookiesFile $cookiesChrome -FmtArgs $fmtArgs
         } elseif ($directoNavegador) {
-            Invoke-BrowserMode -Url $url -FmtArgs $fmtArgs
+            $null = Invoke-BrowserMode -Url $url -FmtArgs $fmtArgs
         } else {
             $r = Start-Download -Url $url -FmtArgs $fmtArgs -Extra $extraCookies -Template '%(title).150B [%(id)s].%(ext)s'
             if (-not $r.Ok) {
@@ -823,7 +1019,7 @@ try {
                 $sinArreglo = ($r.Errores -join ' ') -match 'DRM|HTTP Error 404|getaddrinfo|timed out'
                 if (-not $sinArreglo) {
                     $m = Read-Timeout -Prompt '  Probar el MODO NAVEGADOR (busca el video dentro de la pagina)?' -Default 's' -Seconds 5
-                    if ($m -match '^s') { Invoke-BrowserMode -Url $url -FmtArgs $fmtArgs }
+                    if ($m -match '^s') { $null = Invoke-BrowserMode -Url $url -FmtArgs $fmtArgs }
                 }
             }
         }
