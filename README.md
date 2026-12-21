@@ -16,6 +16,7 @@ La idea del repositorio no es solo la herramienta, sino entender **por qué func
 - Muestra los errores en rojo con el formato de PowerShell, más una sugerencia en español.
 - **Modo navegador**: si `yt-dlp` no reconoce la página, abre la página en Edge, le da play al video y captura la dirección real del stream.
 - **Extensión de Chrome**: captura el video desde *tu* Chrome, con tu sesión iniciada, y se lo pasa a la app por el portapapeles.
+- **Modo lote**: le das un CSV con un listado de links y baja todos los videos uno por uno, sin intervención.
 - Las preguntas importantes se responden solas a los 5 segundos con la opción recomendada.
 - Si faltan `yt-dlp` o `ffmpeg`, los descarga la primera vez.
 
@@ -31,10 +32,36 @@ Opciones extra del menú:
 | Tecla | Qué hace |
 |---|---|
 | `1b` | Va directo al modo navegador con la opción 1 |
+| `l` | Descarga un listado de links desde un CSV (ver *Modo lote*) |
 | `x` | Muestra cómo instalar la extensión de Chrome |
 | `c` | Usa las cookies de un navegador (Firefox es el más confiable) |
 | `u` | Actualiza `yt-dlp` |
 | `s` | Sale |
+
+### Modo lote (listado de links en un CSV)
+
+Dos formas de usarlo:
+
+- **Arrastrá el CSV sobre `DescargarVideo.bat`**, o
+- abrí la app, elegí `l` y pegá la ruta del archivo (Enter abre una ventana para buscarlo).
+
+La app pregunta el formato **una sola vez** (si no tocás nada, a los 10 segundos elige MP4 en la mejor calidad) y después baja todo sola:
+
+- Toma el **primer link de cada fila**, esté en la columna que esté y con cualquier separador (`,`, `;` o tab). Sirve también un `.txt` con un link por línea. Ignora el encabezado, las filas sin link, las que empiezan con `#` y los links repetidos.
+- Si `yt-dlp` no puede con un link, prueba solo el **modo navegador invisible** y toma el primer video que encuentra. Si igual falla, lo anota y sigue con el siguiente.
+- Guarda todo en `Descargas\<nombre del CSV>\`, con un `_informe <fecha>.csv` (link, estado, archivo o error) que abre directo en Excel.
+- Lleva la cuenta en `_descargados.txt`: si cortás el lote o algo falló, **volvé a cargar el mismo CSV** y sigue solo con lo que falta. Los que fallaron quedan además en `_fallidos.csv`.
+- Mientras corre, la PC no entra en suspensión.
+
+Ejemplo de CSV:
+
+```csv
+titulo;link
+Clase 1;https://www.youtube.com/watch?v=XXXXXXXXXXX
+Clase 2;https://plataforma.com/curso/clase-2
+```
+
+> Los videos que piden iniciar sesión pueden fallar en el lote (el modo navegador invisible no inicia sesión). Para esos, iniciá sesión una vez con `1b` (Edge visible): la sesión queda guardada en el perfil de la app y los lotes siguientes la usan.
 
 ### Requisitos
 
